@@ -27,10 +27,6 @@
     {
       "url": "https://sequesteredyeti.art/hive/state.json",
       "json": true
-    },
-    {
-      "url": "https://snowphamtom.github.io/",
-      "json": false
     }
   ],
   "repos": [
