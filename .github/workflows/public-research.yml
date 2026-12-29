@@ -1,0 +1,82 @@
+name: public-research
+
+on:
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: public-research-{ "${{ github.ref }}" }
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Check availability of recent public research
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, time, urllib.parse, urllib.request
+          import xml.etree.ElementTree as ET
+
+          queries = {
+              "Dynamical systems": "cat:math.DS",
+              "Multi-agent systems": "cat:cs.MA",
+              "Logic in computer science": "cat:cs.LO",
+              "Formalization": "all:Lean AND all:formalization",
+              "Navier-Stokes regularity": 'all:"Navier-Stokes" AND all:regularity',
+          }
+          ns = {"a": "http://www.w3.org/2005/Atom"}
+          lines = ["## Public research", "", "| Topic | Paper | Published |", "|---|---|---|"]
+          failed = 0
+          for i, (topic, query) in enumerate(queries.items()):
+              if i:
+                  time.sleep(3.2)
+              params = urllib.parse.urlencode({
+                  "search_query": query, "start": 0, "max_results": 3,
+                  "sortBy": "submittedDate", "sortOrder": "descending"
+              })
+              request = urllib.request.Request(
+                  "https://export.arxiv.org/api/query?" + params,
+                  headers={"User-Agent": "public-research-check/1.0"})
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          root = ET.fromstring(response.read())
+                      entries = root.findall("a:entry", ns)
+                      if not entries:
+                          raise ValueError("no entries returned")
+                      rows = []
+                      for e in entries:
+                          aid = (e.findtext("a:id", "", ns) or "").strip()
+                          match = re.fullmatch(r"https?://arxiv\.org/abs/([A-Za-z0-9./-]+)", aid)
+                          if not match:
+                              raise ValueError("invalid research identifier")
+                          title = " ".join((e.findtext("a:title", "", ns) or "").split())
+                          title = re.sub(r"[\[\]<>|@]", "", title)
+                          published = (e.findtext("a:published", "", ns) or "")[:10]
+                          rows.append("| " + topic + " | [" + title + "](https://arxiv.org/abs/" + match.group(1) + ") | " + published + " |")
+                      lines.extend(rows)
+                      break
+                  except Exception as exc:
+                      if attempt < 2:
+                          time.sleep(5)
+                      else:
+                          failed += 1
+                          lines.append("| " + topic + " | Request failed (" + type(exc).__name__ + ") | |")
+
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary)
+          sys.exit(1 if failed else 0)
+          PY
