@@ -1,0 +1,209 @@
+name: hive-relay
+
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: hive-relay
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check public health and report drift
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const fs = require('fs');
+            const targets = JSON.parse(fs.readFileSync('targets.json', 'utf8'));
+            const results = [];
+            const add = (target, ok, detail) => results.push({ target, ok, detail });
+
+            async function retry(fn) {
+              let last;
+              for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                  return await fn();
+                } catch (error) {
+                  last = error;
+                  const status = error && error.status;
+                  if (status && status >= 400 && status < 500 && status !== 429) break;
+                  if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 1500));
+                }
+              }
+              throw last;
+            }
+
+            function errorText(error) {
+              return error && error.status ? 'GitHub API HTTP ' + error.status : 'request failed or timed out';
+            }
+
+            await Promise.all(targets.urls.map(async target => {
+              try {
+                const detail = await retry(async () => {
+                  const response = await fetch(target.url, {
+                    redirect: 'follow',
+                    signal: AbortSignal.timeout(20000),
+                    headers: { 'User-Agent': 'hive-relay', 'Cache-Control': 'no-cache' }
+                  });
+                  if (response.status !== 200) {
+                    if (response.body) await response.body.cancel().catch(() => {});
+                    const error = new Error('HTTP ' + response.status);
+                    error.httpStatus = response.status;
+                    if (![429, 500, 502, 503, 504].includes(response.status)) error.status = response.status;
+                    throw error;
+                  }
+                  if (target.json) {
+                    const text = await response.text();
+                    try {
+                      JSON.parse(text);
+                    } catch {
+                      const error = new Error('HTTP 200 but invalid JSON');
+                      error.invalidJson = true;
+                      error.status = 422;
+                      throw error;
+                    }
+                    return 'HTTP 200, valid JSON';
+                  }
+                  if (response.body) await response.body.cancel().catch(() => {});
+                  return 'HTTP 200';
+                });
+                add(target.url, true, detail);
+              } catch (error) {
+                if (error.httpStatus) add(target.url, false, 'HTTP ' + error.httpStatus + ', expected 200');
+                else if (error.invalidJson) add(target.url, false, 'HTTP 200, invalid JSON');
+                else add(target.url, false, 'request failed or timed out');
+              }
+            }));
+
+            const failedConclusions = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale']);
+
+            for (let index = 0; index < targets.repos.length; index++) {
+              const name = targets.repos[index];
+              let label = 'repository #' + (index + 1);
+              try {
+                const [owner, repo] = name.split('/');
+                const { data: info } = await retry(() => github.rest.repos.get({ owner, repo }));
+                if (info.private !== false || (info.visibility && info.visibility !== 'public')) {
+                  add(label, false, 'repository is not publicly readable');
+                  continue;
+                }
+                label = name;
+                const problems = [];
+                if (info.archived) problems.push('repository is archived');
+                const { data: branch } = await retry(() => github.rest.repos.getBranch({ owner, repo, branch: info.default_branch }));
+                const ref = branch.commit.sha;
+
+                const { data: combined } = await retry(() => github.rest.repos.getCombinedStatusForRef({ owner, repo, ref, per_page: 100 }));
+                const statuses = [...(combined.statuses || [])];
+                for (let page = 2; statuses.length < combined.total_count; page++) {
+                  const { data: next } = await retry(() => github.rest.repos.getCombinedStatusForRef({ owner, repo, ref, per_page: 100, page }));
+                  if (!next.statuses || next.statuses.length === 0) break;
+                  statuses.push(...next.statuses);
+                }
+                if (combined.total_count > 0 && ['failure', 'error'].includes(combined.state)) {
+                  problems.push('combined status is ' + combined.state);
+                } else if (statuses.some(s => ['failure', 'error'].includes(s.state))) {
+                  problems.push('one or more commit statuses failed');
+                }
+
+                const checks = await retry(() => github.paginate(github.rest.checks.listForRef, { owner, repo, ref, per_page: 100, filter: 'latest' }));
+                const bad = checks.filter(c => failedConclusions.has(c.conclusion));
+                if (bad.length) {
+                  problems.push(bad.length + ' check run(s) failed (' + [...new Set(bad.map(c => c.conclusion))].sort().join(', ') + ')');
+                }
+
+                if (problems.length) add(label, false, ref.slice(0, 8) + ': ' + problems.join('; '));
+                else {
+                  const pending = checks.some(c => c.status !== 'completed') || (combined.total_count > 0 && combined.state === 'pending');
+                  add(label, true, ref.slice(0, 8) + ': not archived, no failing status or checks' + (pending ? ', some pending' : ''));
+                }
+              } catch (error) {
+                add(label, false, errorText(error));
+              }
+            }
+
+            const order = [...targets.urls.map(t => t.url), ...targets.repos];
+            results.sort((a, b) => order.indexOf(a.target) - order.indexOf(b.target));
+
+            const failures = results.filter(r => !r.ok);
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const fixedTitle = 'hive-relay: drift detected';
+            const labelName = 'relay-drift';
+            const checkedAt = new Date().toISOString();
+            const runUrl = context.serverUrl + '/' + owner + '/' + repo + '/actions/runs/' + context.runId;
+            const escape = value => String(value).replace(/[\n\r|]/g, ' ');
+            const rows = items => items.map(r => '- ' + escape(r.target) + ': ' + escape(r.detail)).join('\n');
+
+            const open = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', per_page: 100 });
+            const hasLabel = issue => (issue.labels || []).some(l => (typeof l === 'string' ? l : l.name) === labelName);
+            const driftIssues = open
+              .filter(issue => !issue.pull_request && (hasLabel(issue) || issue.title === fixedTitle))
+              .sort((a, b) => a.number - b.number);
+
+            let action = 'No drift; no open drift issue.';
+            if (failures.length) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: labelName });
+              } catch (error) {
+                if (error.status !== 404) throw error;
+                try {
+                  await github.rest.issues.createLabel({ owner, repo, name: labelName, color: 'd73a4a', description: 'Public site or repository health drift' });
+                } catch (createError) {
+                  if (createError.status !== 422) throw createError;
+                  await github.rest.issues.getLabel({ owner, repo, name: labelName });
+                }
+              }
+
+              const body = 'Checked: ' + checkedAt + '\n\n' +
+                failures.length + ' of ' + results.length + ' checks failed.\n\n' +
+                rows(failures) + '\n\n[Workflow run](' + runUrl + ')';
+
+              if (driftIssues.length === 0) {
+                const { data: created } = await github.rest.issues.create({ owner, repo, title: fixedTitle, body, labels: [labelName] });
+                action = 'Opened drift issue #' + created.number + '.';
+              } else {
+                const primary = driftIssues[0];
+                const labels = (primary.labels || []).map(l => typeof l === 'string' ? l : l.name);
+                if (!labels.includes(labelName)) labels.push(labelName);
+                await github.rest.issues.update({ owner, repo, issue_number: primary.number, title: fixedTitle, body, labels });
+                action = 'Updated drift issue #' + primary.number + '.';
+                for (const duplicate of driftIssues.slice(1)) {
+                  await github.rest.issues.createComment({ owner, repo, issue_number: duplicate.number, body: 'Duplicate of #' + primary.number + '.' });
+                  await github.rest.issues.update({ owner, repo, issue_number: duplicate.number, state: 'closed', state_reason: 'not_planned' });
+                }
+              }
+            } else if (driftIssues.length) {
+              for (const issue of driftIssues) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: issue.number,
+                  body: 'Recovered: all ' + results.length + ' checks are healthy as of ' + checkedAt + '. [Workflow run](' + runUrl + ')'
+                });
+                await github.rest.issues.update({ owner, repo, issue_number: issue.number, state: 'closed', state_reason: 'completed' });
+              }
+              action = 'Closed drift issue(s) ' + driftIssues.map(i => '#' + i.number).join(', ') + ' after recovery.';
+            }
+
+            const summaryRows = results.map(r => [escape(r.target), r.ok ? 'OK' : 'DRIFT', escape(r.detail)]);
+            await core.summary
+              .addHeading('hive-relay', 2)
+              .addRaw((results.length - failures.length) + ' of ' + results.length + ' checks healthy. ' + action + '\n\n')
+              .addTable([
+                ['Target', 'Result', 'Detail'].map(data => ({ data, header: true })),
+                ...summaryRows
+              ])
+              .write();
+            console.log((results.length - failures.length) + '/' + results.length + ' healthy. ' + action);
