@@ -1,0 +1,44 @@
+{
+  "urls": [
+    {
+      "url": "https://sequesteredyeti.art/",
+      "json": false
+    },
+    {
+      "url": "https://sequesteredyeti.art/games/spades/",
+      "json": false
+    },
+    {
+      "url": "https://sequesteredyeti.art/horizon/",
+      "json": false
+    },
+    {
+      "url": "https://sequesteredyeti.art/altyerr/chioni/",
+      "json": false
+    },
+    {
+      "url": "https://sequesteredyeti.art/hive/",
+      "json": false
+    },
+    {
+      "url": "https://sequesteredyeti.art/hive/board.json",
+      "json": true
+    },
+    {
+      "url": "https://sequesteredyeti.art/hive/state.json",
+      "json": true
+    },
+    {
+      "url": "https://snowphamtom.github.io/",
+      "json": false
+    }
+  ],
+  "repos": [
+    "snowphamtom/sequesteredyeti-site",
+    "snowphamtom/spades-sovereign-table",
+    "snowphamtom/hive",
+    "snowphamtom/sequestered-altyerr-engine",
+    "snowphamtom/members-gate",
+    "snowphamtom/hall-looks"
+  ]
+}
