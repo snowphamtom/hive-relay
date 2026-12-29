@@ -1,0 +1,101 @@
+name: public-ledger
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "HIVE/**"
+      - ".github/workflows/public-ledger.yml"
+  pull_request:
+    paths:
+      - "HIVE/**"
+      - ".github/workflows/public-ledger.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-ledger-{ "${{ github.ref }}" }
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate public ledger and local links
+        env:
+          BASE_SHA: ${{ github.event.before || github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+          from urllib.parse import unquote
+          from datetime import datetime
+
+          root = Path.cwd().resolve()
+          hive = root / "HIVE"
+          for name in ["README.md", "STARTING_LINE.md", "interactions.jsonl"]:
+              if not (hive / name).is_file():
+                  sys.exit("missing HIVE/" + name)
+
+          errors = []
+          seen = set()
+          fields = {"ts", "lane", "actor", "kind", "pointer", "status", "purpose"}
+          data = (hive / "interactions.jsonl").read_bytes()
+          if data and not data.endswith(b"\n"):
+              errors.append("ledger does not end with a newline")
+          for n, line in enumerate(data.decode("utf-8").splitlines(), 1):
+              try:
+                  x = json.loads(line)
+                  assert isinstance(x, dict) and set(x) == fields
+                  for k in ["ts", "lane", "actor", "kind", "pointer", "status"]:
+                      assert isinstance(x[k], str) and x[k]
+                  assert datetime.fromisoformat(x["ts"]).tzinfo is not None
+                  assert x["status"] in {"EXISTS", "ABSENT"}
+                  p = x["pointer"]
+                  assert re.fullmatch(r"[0-9a-f]{40}", p) or re.fullmatch(
+                      r"https://(?:sequesteredyeti\.art|github\.com/snowphamtom)/\S*", p)
+                  purpose = x["purpose"]
+                  assert isinstance(purpose, dict) and set(purpose) == {"goal", "moves"}
+                  assert all(isinstance(v, str) and v for v in purpose.values())
+                  canonical = json.dumps(x, sort_keys=True)
+                  assert canonical not in seen
+                  seen.add(canonical)
+              except (ValueError, TypeError, AssertionError, KeyError):
+                  errors.append(f"invalid or duplicate public ledger line {n}")
+
+          base = os.environ.get("BASE_SHA", "")
+          if base and set(base) != {"0"}:
+              exists = subprocess.run(["git", "cat-file", "-e", base + "^{commit}"], capture_output=True)
+              if exists.returncode:
+                  errors.append("base commit is unavailable; cannot verify append-only history")
+              else:
+                  for name in ["interactions.jsonl", "STARTING_LINE.md"]:
+                      old = subprocess.run(["git", "show", base + ":HIVE/" + name], capture_output=True)
+                      if old.returncode == 0 and not (hive / name).read_bytes().startswith(old.stdout):
+                          errors.append(f"HIVE/{name} is not append-only")
+
+          for p in sorted(hive.rglob("*.md")):
+              for target in re.findall(r"(?<!!)\[[^\]\n]*\]\(([^)\s]+)\)", p.read_text()):
+                  if re.match(r"^(https?://|#)", target):
+                      continue
+                  dest = (p.parent / unquote(target.split("#", 1)[0])).resolve()
+                  if not dest.is_relative_to(root) or not dest.exists():
+                      errors.append(f"broken link in {p.relative_to(root)}: {target}")
+
+          if errors:
+              sys.exit("\n".join(errors))
+          print(f"Validated {len(seen)} public records and all local HIVE links.")
+          PY
